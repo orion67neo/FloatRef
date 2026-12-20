@@ -1,0 +1,15 @@
+name: FloatRef
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: bash build.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: FloatRef-unsigned
+          path: FloatRef.ipa
+          if-no-files-found: error
