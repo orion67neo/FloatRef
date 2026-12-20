@@ -12,6 +12,24 @@ struct Surface: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
+enum Control: String, CaseIterable {
+    case zoom = "Zoom", horizontal = "Trái / Phải", vertical = "Lên / Xuống"
+    var next: Control {
+        switch self {
+        case .zoom: return .horizontal
+        case .horizontal: return .vertical
+        case .vertical: return .zoom
+        }
+    }
+    func move(_ position: CGSize, zoom: CGFloat, forward: Bool) -> CGSize {
+        let bound = max(0,(zoom-1)/2)
+        let step: CGFloat = forward ? -0.12 : 0.12
+        func shifted(_ v: CGFloat) -> CGFloat { max(-bound,min(bound,v+step)) }
+        return CGSize(width:self == .horizontal ? shifted(position.width) : position.width,
+                      height:self == .vertical ? shifted(position.height) : position.height)
+    }
+}
+
 final class Reference: NSObject, ObservableObject, AVPictureInPictureSampleBufferPlaybackDelegate, AVPictureInPictureControllerDelegate {
     final class Display: UIView {
         override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
@@ -27,6 +45,20 @@ final class Reference: NSObject, ObservableObject, AVPictureInPictureSampleBuffe
     @Published var starting = false
     @Published var active = false
     var paused = false
+    @Published var control: Control = .zoom
+    private var badgeID = 0
+    private var badge: String?
+    func showControl() {
+        badgeID += 1
+        let id = badgeID
+        badge = control.rawValue + "  ·  " + String(Int(zoom*100)) + "%"
+        draw()
+        DispatchQueue.main.asyncAfter(deadline:.now()+1.8) { [weak self] in
+            guard let self, self.badgeID == id else { return }
+            self.badge = nil
+            self.draw()
+        }
+    }
     override init() {
         super.init()
         screen.videoGravity = .resizeAspect
@@ -70,6 +102,18 @@ final class Reference: NSObject, ObservableObject, AVPictureInPictureSampleBuffe
             let x = max(-limit,min(limit,offset.width)), y = max(-limit,min(limit,offset.height))
             if x != offset.width || y != offset.height { offset = CGSize(width:x,height:y) }
             photo.draw(in:CGRect(x:(x-limit)*a,y:(y-limit)*b,width:a*zoom,height:b*zoom))
+            if active, let badge {
+                let attributes: [NSAttributedString.Key:Any] = [
+                    .font: UIFont.boldSystemFont(ofSize:min(a/13,b/10)),
+                    .foregroundColor: UIColor.white
+                ]
+                let text = badge as NSString
+                let size = text.size(withAttributes:attributes)
+                let box = CGRect(x:(a-size.width)/2,y:b*0.72-size.height/2,width:size.width,height:size.height)
+                UIColor.black.withAlphaComponent(0.75).setFill()
+                UIBezierPath(roundedRect:box.insetBy(dx:-a*0.025,dy:-b*0.012),cornerRadius:12).fill()
+                text.draw(at:box.origin,withAttributes:attributes)
+            }
             UIGraphicsPopContext()
         }
         var desc: CMVideoFormatDescription?
@@ -134,21 +178,36 @@ final class Reference: NSObject, ObservableObject, AVPictureInPictureSampleBuffe
         }
         try? AVAudioSession.sharedInstance().setActive(false, options:.notifyOthersOnDeactivation)
     }
-    func pictureInPictureControllerDidStartPictureInPicture(_ p: AVPictureInPictureController) { starting = false; active = true; message = "Hãy chuyển sang ibisPaint" }
+    func pictureInPictureControllerDidStartPictureInPicture(_ p: AVPictureInPictureController) { starting = false; active = true; showControl(); message = "Nút giữa đổi chế độ · Hai nút tua chỉnh ảnh" }
     func pictureInPictureControllerDidStopPictureInPicture(_ p: AVPictureInPictureController) {
         starting = false; active = false; message = "Đã đóng PiP"
         try? AVAudioSession.sharedInstance().setActive(false)
         draw()
     }
     func pictureInPictureController(_ p: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) { fail("Lỗi PiP",error) }
-    func pictureInPictureController(_ p: AVPictureInPictureController, setPlaying playing: Bool) { paused = !playing; p.invalidatePlaybackState() }
+    func pictureInPictureController(_ p: AVPictureInPictureController, setPlaying playing: Bool) {
+        let changed = paused == playing
+        paused = !playing
+        if active && changed {
+            control = control.next
+            showControl()
+        }
+        p.invalidatePlaybackState()
+    }
     func pictureInPictureControllerIsPlaybackPaused(_ p: AVPictureInPictureController) -> Bool { paused }
     func pictureInPictureControllerTimeRangeForPlayback(_ p: AVPictureInPictureController) -> CMTimeRange {
         CMTimeRange(start:CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()),CMTime(seconds:3600,preferredTimescale:600)),duration:CMTime(seconds:7200,preferredTimescale:600))
     }
     func pictureInPictureController(_ p: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) { draw() }
     func pictureInPictureController(_ p: AVPictureInPictureController, skipByInterval interval: CMTime, completion completionHandler: @escaping () -> Void) {
-        scale(zoom * (interval.seconds > 0 ? 1.25 : 0.8))
+        let forward = interval.seconds > 0
+        if control == .zoom {
+            scale(zoom * (forward ? 1.25 : 0.8))
+        } else {
+            if zoom <= 1 { scale(1.5) }
+            offset = control.move(offset,zoom:zoom,forward:forward)
+        }
+        showControl()
         completionHandler()
     }
 }
@@ -188,6 +247,11 @@ struct Editor: View {
                 Button("\(Int(ref.zoom*100))%") { ref.reset() }
                 Button("+") { ref.scale(ref.zoom*1.25) }
             }.font(.title3.bold()).padding().background(.ultraThinMaterial,in:Capsule()).disabled(ref.photo == nil)
+            Picker("Nút tua trong PiP",selection:$ref.control) {
+                ForEach(Control.allCases,id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+            }.pickerStyle(.segmented)
+            .onChange(of:ref.control) { _,_ in if ref.active { ref.showControl() } }
+            Text("Trong PiP, bấm nút giữa để đổi chế độ rồi dùng hai nút tua.").font(.caption).foregroundStyle(.secondary)
             Button(ref.active ? "Đóng PiP" : (ref.starting ? "Đang mở…" : "Mở cửa sổ nổi")) { ref.toggle() }
                 .buttonStyle(.borderedProminent).controlSize(.large).disabled(!ref.active && (ref.starting || ref.photo == nil))
         }.padding().tint(Color(red:0.67,green:0.55,blue:1))
