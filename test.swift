@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 let h = Control.zoom.next, v = h.next
 precondition(h == .horizontal && v == .vertical && v.next == .zoom)
 let right = h.move(.zero,zoom:2,forward:true)
