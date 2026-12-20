@@ -107,7 +107,7 @@ final class Reference: NSObject, ObservableObject, AVPictureInPictureSampleBuffe
         CMTimeRange(start:CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()),CMTime(seconds:3600,preferredTimescale:600)),duration:CMTime(seconds:7200,preferredTimescale:600))
     }
     func pictureInPictureController(_ p: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) { draw() }
-    func pictureInPictureController(_ p: AVPictureInPictureController, skipByInterval interval: CMTime, completionHandler: @escaping () -> Void) {
+    func pictureInPictureController(_ p: AVPictureInPictureController, skipByInterval interval: CMTime, completion completionHandler: @escaping () -> Void) {
         scale(zoom * (interval.seconds > 0 ? 1.25 : 0.8))
         completionHandler()
     }
