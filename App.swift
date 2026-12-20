@@ -19,28 +19,30 @@ final class Reference: NSObject, ObservableObject, AVPictureInPictureSampleBuffe
     let view = Display()
     var screen: AVSampleBufferDisplayLayer { view.layer as! AVSampleBufferDisplayLayer }
     var controller: AVPictureInPictureController?
-    var observation: NSKeyValueObservation?
-    var photo: UIImage?
+    private var attempt = 0
+    @Published var photo: UIImage?
     @Published var zoom: CGFloat = 1
     @Published var offset = CGSize.zero
     @Published var message = "Chọn ảnh để bắt đầu"
-    @Published var ready = false
+    @Published var starting = false
     @Published var active = false
     var paused = false
     override init() {
         super.init()
         screen.videoGravity = .resizeAspect
-        guard AVPictureInPictureController.isPictureInPictureSupported() else {
-            message = "Thiết bị chưa hỗ trợ PiP"
-            return
+        var clock: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(allocator: nil, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &clock) == noErr, let clock {
+            CMTimebaseSetTime(clock, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(clock, rate: 1)
+            screen.controlTimebase = clock
         }
+    }
+    func prepareController() {
+        guard controller == nil else { return }
         let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: screen, playbackDelegate: self)
         let pip = AVPictureInPictureController(contentSource: source)
         pip.delegate = self
         controller = pip
-        observation = pip.observe(\.isPictureInPicturePossible, options: [.initial,.new]) { [weak self] p,_ in
-            DispatchQueue.main.async { self?.ready = p.isPictureInPicturePossible }
-        }
     }
     func reset() { zoom = 1; offset = .zero; draw() }
     func scale(_ value: CGFloat) {
@@ -86,21 +88,59 @@ final class Reference: NSObject, ObservableObject, AVPictureInPictureSampleBuffe
     }
     func toggle() {
         if active { controller?.stopPictureInPicture(); return }
+        guard !starting, photo != nil else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            message = "iOS báo thiết bị không hỗ trợ PiP."
+            return
+        }
+        guard view.window != nil else { message = "Ảnh chưa hiển thị. Hãy thử lại."; return }
+        starting = true
+        attempt += 1
+        message = "Đang chuẩn bị PiP…"
         do {
             let audio = AVAudioSession.sharedInstance()
-            try audio.setCategory(.playback,mode:.moviePlayback,options:[.mixWithOthers])
+            try audio.setCategory(.playback, mode:.moviePlayback, options:[.mixWithOthers])
             try audio.setActive(true)
+            paused = false
+            prepareController()
+            controller?.invalidatePlaybackState()
             draw()
-            controller?.startPictureInPicture()
-        } catch { message = error.localizedDescription }
+            waitForPiP(attempt, 0)
+        } catch { fail("Phiên phát",error) }
     }
-    func pictureInPictureControllerDidStartPictureInPicture(_ p: AVPictureInPictureController) { active = true; message = "Hãy chuyển sang ibisPaint" }
+    private func waitForPiP(_ id: Int, _ tick: Int) {
+        guard starting, attempt == id, let pip = controller else { return }
+        if pip.isPictureInPicturePossible {
+            message = "Đang mở PiP…"
+            pip.startPictureInPicture()
+            DispatchQueue.main.asyncAfter(deadline:.now()+6) { [weak self] in
+                guard let self, self.starting, self.attempt == id, !pip.isPictureInPictureActive else { return }
+                self.fail("iOS chưa phản hồi. Hãy thử lại.",nil)
+            }
+        } else if tick >= 30 {
+            fail("iOS chưa cho mở PiP (khung ảnh: "+String(screen.status.rawValue)+"). Hãy đóng PiP khác nếu có rồi thử lại.",screen.error)
+        } else {
+            if tick % 3 == 2 { draw() }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.15) { [weak self] in
+                self?.waitForPiP(id,tick+1)
+            }
+        }
+    }
+    private func fail(_ reason: String, _ error: Error?) {
+        starting = false
+        message = reason
+        if let e = error as NSError? {
+            message += " "+e.domain+" ("+String(e.code)+") "+e.localizedDescription
+        }
+        try? AVAudioSession.sharedInstance().setActive(false, options:.notifyOthersOnDeactivation)
+    }
+    func pictureInPictureControllerDidStartPictureInPicture(_ p: AVPictureInPictureController) { starting = false; active = true; message = "Hãy chuyển sang ibisPaint" }
     func pictureInPictureControllerDidStopPictureInPicture(_ p: AVPictureInPictureController) {
-        active = false; message = "Đã đóng PiP"
+        starting = false; active = false; message = "Đã đóng PiP"
         try? AVAudioSession.sharedInstance().setActive(false)
         draw()
     }
-    func pictureInPictureController(_ p: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) { message = error.localizedDescription }
+    func pictureInPictureController(_ p: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) { fail("Lỗi PiP",error) }
     func pictureInPictureController(_ p: AVPictureInPictureController, setPlaying playing: Bool) { paused = !playing; p.invalidatePlaybackState() }
     func pictureInPictureControllerIsPlaybackPaused(_ p: AVPictureInPictureController) -> Bool { paused }
     func pictureInPictureControllerTimeRangeForPlayback(_ p: AVPictureInPictureController) -> CMTimeRange {
@@ -148,8 +188,8 @@ struct Editor: View {
                 Button("\(Int(ref.zoom*100))%") { ref.reset() }
                 Button("+") { ref.scale(ref.zoom*1.25) }
             }.font(.title3.bold()).padding().background(.ultraThinMaterial,in:Capsule()).disabled(ref.photo == nil)
-            Button(ref.active ? "Đóng PiP" : "Mở cửa sổ nổi") { ref.toggle() }
-                .buttonStyle(.borderedProminent).controlSize(.large).disabled(!ref.active && (!ref.ready || ref.photo == nil))
+            Button(ref.active ? "Đóng PiP" : (ref.starting ? "Đang mở…" : "Mở cửa sổ nổi")) { ref.toggle() }
+                .buttonStyle(.borderedProminent).controlSize(.large).disabled(!ref.active && (ref.starting || ref.photo == nil))
         }.padding().tint(Color(red:0.67,green:0.55,blue:1))
         .background(LinearGradient(colors:[Color.indigo.opacity(0.4),.black],startPoint:.topLeading,endPoint:.bottom))
         .task(id:item) {
